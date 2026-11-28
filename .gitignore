@@ -1,5 +1,7 @@
 node_modules
 .env
 sessions_db.json
+chat_memory.json
+graphify-out/
 *.log
 test_*.js
