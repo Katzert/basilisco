@@ -18,7 +18,7 @@
           "value": "(?<subdomain>chat|telechat|telegram)\\..*"
         }
       ],
-      "destination": "/public/telechat/index.html"
+      "destination": "/telechat/index.html"
     },
     {
       "source": "/:path*",
@@ -28,12 +28,10 @@
           "value": "(?<subdomain>chat|telechat|telegram)\\..*"
         }
       ],
-      "destination": "/public/telechat/:path*"
+      "destination": "/telechat/:path*"
     },
-    { "source": "/telechat/", "destination": "/public/telechat/index.html" },
-    { "source": "/telechat/(.*)", "destination": "/public/telechat/$1" },
-    { "source": "/telegram/", "destination": "/public/telechat/index.html" },
-    { "source": "/telegram/(.*)", "destination": "/public/telechat/$1" },
-    { "source": "/(.*)", "destination": "/public/$1" }
+    { "source": "/telechat/", "destination": "/telechat/index.html" },
+    { "source": "/telegram/", "destination": "/telechat/index.html" },
+    { "source": "/telegram/(.*)", "destination": "/telechat/$1" }
   ]
 }
