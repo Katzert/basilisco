@@ -576,8 +576,9 @@ test('Rate limiter caps bucket map size and chatLimiter enforces stricter limit 
 });
 
 test('TeleChat supports KV_REST_API_* env aliases, msg.e2e validation, /api/telechat/status, and cross-instance Redis SSE', async () => {
-    // 1. Validate KV_REST_API_* alias detection & Redis mock cross-instance SSE push
+    // 1. Validate KV_REST_API_* alias detection & Redis Hash mock cross-instance SSE push
     const kvMem = new Map();
+    const kvHashes = new Map();
     const mockFetch = async (_url, opts) => {
         const cmd = JSON.parse(opts.body);
         const op = String(cmd[0] || '').toUpperCase();
@@ -588,8 +589,45 @@ test('TeleChat supports KV_REST_API_* env aliases, msg.e2e validation, /api/tele
             kvMem.set(cmd[1], cmd[2]);
             return { ok: true, json: async () => ({ result: 'OK' }) };
         }
+        if (op === 'HGETALL') {
+            const h = kvHashes.get(cmd[1]);
+            if (!h) return { ok: true, json: async () => ({ result: [] }) };
+            const flat = [];
+            for (const [f, v] of h.entries()) flat.push(f, v);
+            return { ok: true, json: async () => ({ result: flat }) };
+        }
+        if (op === 'HGET') {
+            const h = kvHashes.get(cmd[1]);
+            return { ok: true, json: async () => ({ result: h?.get(cmd[2]) ?? null }) };
+        }
+        if (op === 'HSETNX') {
+            if (!kvHashes.has(cmd[1])) kvHashes.set(cmd[1], new Map());
+            const h = kvHashes.get(cmd[1]);
+            if (h.has(cmd[2])) return { ok: true, json: async () => ({ result: 0 }) };
+            h.set(cmd[2], cmd[3]);
+            return { ok: true, json: async () => ({ result: 1 }) };
+        }
+        if (op === 'HSET') {
+            if (!kvHashes.has(cmd[1])) kvHashes.set(cmd[1], new Map());
+            kvHashes.get(cmd[1]).set(cmd[2], cmd[3]);
+            return { ok: true, json: async () => ({ result: 1 }) };
+        }
+        if (op === 'HDEL') {
+            const h = kvHashes.get(cmd[1]);
+            let count = 0;
+            if (h) {
+                for (const field of cmd.slice(2)) {
+                    if (h.delete(field)) count += 1;
+                }
+            }
+            return { ok: true, json: async () => ({ result: count }) };
+        }
+        if (op === 'EXPIRE') {
+            return { ok: true, json: async () => ({ result: 1 }) };
+        }
         if (op === 'DEL') {
             kvMem.delete(cmd[1]);
+            kvHashes.delete(cmd[1]);
             return { ok: true, json: async () => ({ result: 1 }) };
         }
         return { ok: false, status: 400, json: async () => ({ error: 'Unsupported' }) };
@@ -694,6 +732,21 @@ test('TeleChat supports KV_REST_API_* env aliases, msg.e2e validation, /api/tele
         const msgEvt = pushed.find(e => e.event === 'message');
         assert.ok(msgEvt, 'Expected cross-Lambda SSE message event on Lambda A');
         assert.equal(msgEvt.data.id, 'm_split_1');
+
+        // Concurrent writes + receipt on separate Lambdas never overwrite each other in Redis Hash
+        await Promise.all([
+            storeA.addMessage('SPLIT1', { id: 'm_conc_1', timestamp: Date.now(), text: 'a' }),
+            storeB.addMessage('SPLIT1', { id: 'm_conc_2', timestamp: Date.now() + 1, text: 'b' }),
+            storeA.addMessage('SPLIT1', { id: 'm_conc_3', timestamp: Date.now() + 2, text: 'c' }),
+            storeB.markReceipt('SPLIT1', 'm_split_1')
+        ]);
+        const afterConc = await storeA.getMessages('SPLIT1');
+        const ids = new Set(afterConc.map(m => m.id));
+        assert.equal(ids.has('m_split_1'), true);
+        assert.equal(ids.has('m_conc_1'), true);
+        assert.equal(ids.has('m_conc_2'), true);
+        assert.equal(ids.has('m_conc_3'), true);
+        assert.equal(afterConc.find(m => m.id === 'm_split_1').status, 'read');
 
         await reader.cancel().catch(() => {});
         controller.abort();

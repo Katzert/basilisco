@@ -92,12 +92,46 @@ function createTelechatStore(options = {}) {
         return data.result;
     }
 
+    function roomHashKey(room) {
+        return `telechat:msgs:${room}`;
+    }
+
+    function parseRedisHashResult(raw) {
+        if (!raw) return [];
+        const list = [];
+        if (Array.isArray(raw)) {
+            for (let i = 0; i + 1 < raw.length; i += 2) {
+                try {
+                    const parsed = JSON.parse(raw[i + 1]);
+                    if (parsed && typeof parsed === 'object' && parsed.id) list.push(parsed);
+                } catch {}
+            }
+            return list;
+        }
+        if (typeof raw === 'object') {
+            for (const val of Object.values(raw)) {
+                try {
+                    const parsed = typeof val === 'string' ? JSON.parse(val) : val;
+                    if (parsed && typeof parsed === 'object' && parsed.id) list.push(parsed);
+                } catch {}
+            }
+        }
+        return list;
+    }
+
     async function readRoom(room) {
         if (useRedis) {
-            const raw = await redisCommand(['GET', `telechat:room:${room}`]);
-            if (!raw) return [];
+            const raw = await redisCommand(['HGETALL', roomHashKey(room)]);
+            const list = parseRedisHashResult(raw);
+            if (list.length > 0) {
+                list.sort((a, b) => (Number(a.timestamp) || 0) - (Number(b.timestamp) || 0));
+                return list;
+            }
+            // Fallback read for legacy single-key JSON arrays written before migration
+            const legacyRaw = await redisCommand(['GET', `telechat:room:${room}`]);
+            if (!legacyRaw) return [];
             try {
-                const parsed = JSON.parse(raw);
+                const parsed = JSON.parse(legacyRaw);
                 return Array.isArray(parsed) ? parsed : [];
             } catch {
                 return [];
@@ -106,10 +140,25 @@ function createTelechatStore(options = {}) {
         return Array.isArray(rooms[room]) ? rooms[room] : [];
     }
 
+    async function trimRedisRoomIfNeeded(room) {
+        const list = await readRoom(room);
+        if (list.length <= MAX_MESSAGES_PER_ROOM) return;
+        const overflow = list.slice(0, list.length - MAX_MESSAGES_PER_ROOM).map((m) => m.id).filter(Boolean);
+        if (overflow.length > 0) {
+            await redisCommand(['HDEL', roomHashKey(room), ...overflow]);
+        }
+    }
+
     async function writeRoom(room, messages) {
         const trimmed = messages.slice(-MAX_MESSAGES_PER_ROOM);
         if (useRedis) {
-            await redisCommand(['SET', `telechat:room:${room}`, JSON.stringify(trimmed), 'EX', String(REDIS_TTL_SECONDS)]);
+            const hKey = roomHashKey(room);
+            for (const m of trimmed) {
+                if (m && m.id) {
+                    await redisCommand(['HSET', hKey, m.id, JSON.stringify(m)]);
+                }
+            }
+            await redisCommand(['EXPIRE', hKey, String(REDIS_TTL_SECONDS)]);
             return;
         }
         rooms[room] = trimmed;
@@ -125,22 +174,59 @@ function createTelechatStore(options = {}) {
     }
 
     async function addMessage(room, msg) {
-        const list = await readRoom(room);
-        if (list.some(m => m.id === msg.id)) {
-            return { added: false, message: null };
-        }
         const now = Date.now();
         const storedMsg = {
             ...msg,
             timestamp: Number(msg.timestamp) || now,
             updatedAt: now
         };
+        if (useRedis) {
+            const hKey = roomHashKey(room);
+            const inserted = await redisCommand(['HSETNX', hKey, msg.id, JSON.stringify(storedMsg)]);
+            if (!inserted) {
+                return { added: false, message: null };
+            }
+            await redisCommand(['EXPIRE', hKey, String(REDIS_TTL_SECONDS)]);
+            trimRedisRoomIfNeeded(room).catch(() => {});
+            return { added: true, message: storedMsg };
+        }
+        const list = await readRoom(room);
+        if (list.some(m => m.id === msg.id)) {
+            return { added: false, message: null };
+        }
         list.push(storedMsg);
         await writeRoom(room, list);
         return { added: true, message: storedMsg };
     }
 
     async function toggleReaction(room, messageId, emoji, userId) {
+        if (useRedis) {
+            const hKey = roomHashKey(room);
+            const raw = await redisCommand(['HGET', hKey, messageId]);
+            if (!raw) {
+                return { found: false, messageId, emoji, users: [] };
+            }
+            let target;
+            try {
+                target = JSON.parse(raw);
+            } catch {
+                return { found: false, messageId, emoji, users: [] };
+            }
+            target.reactions = target.reactions && typeof target.reactions === 'object' ? target.reactions : {};
+            const current = Array.isArray(target.reactions[emoji]) ? [...target.reactions[emoji]] : [];
+            const existingIdx = current.indexOf(userId);
+            if (existingIdx >= 0) current.splice(existingIdx, 1);
+            else current.push(userId);
+            if (current.length > 0) target.reactions[emoji] = current;
+            else delete target.reactions[emoji];
+
+            const updatedAt = Date.now();
+            target.updatedAt = updatedAt;
+            await redisCommand(['HSET', hKey, messageId, JSON.stringify(target)]);
+            await redisCommand(['EXPIRE', hKey, String(REDIS_TTL_SECONDS)]);
+            return { found: true, messageId, emoji, users: current, updatedAt };
+        }
+
         const list = await readRoom(room);
         const target = list.find(m => m.id === messageId);
         if (!target) {
@@ -177,6 +263,26 @@ function createTelechatStore(options = {}) {
     }
 
     async function markReceipt(room, messageId) {
+        if (useRedis) {
+            const hKey = roomHashKey(room);
+            const raw = await redisCommand(['HGET', hKey, messageId]);
+            if (!raw) return { updated: false };
+            let target;
+            try {
+                target = JSON.parse(raw);
+            } catch {
+                return { updated: false };
+            }
+            if (!target || target.status === 'read') {
+                return { updated: false };
+            }
+            target.status = 'read';
+            target.updatedAt = Date.now();
+            await redisCommand(['HSET', hKey, messageId, JSON.stringify(target)]);
+            await redisCommand(['EXPIRE', hKey, String(REDIS_TTL_SECONDS)]);
+            return { updated: true, messageId, updatedAt: target.updatedAt };
+        }
+
         const list = await readRoom(room);
         const target = list.find(m => m.id === messageId);
         if (!target || target.status === 'read') {
@@ -190,6 +296,7 @@ function createTelechatStore(options = {}) {
 
     async function clearRoom(room) {
         if (useRedis) {
+            await redisCommand(['DEL', roomHashKey(room)]);
             await redisCommand(['DEL', `telechat:room:${room}`]);
             return;
         }
