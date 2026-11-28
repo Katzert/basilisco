@@ -1319,9 +1319,17 @@ function showRemoteTyping(remoteName) {
 // --- Message Sending Logic ---
 async function sendMessage() {
   const text = dom.messageInput.value.trim();
-  const attachment = state.pendingAttachment;
+  const attachment = state.pendingAttachment ? { ...state.pendingAttachment } : null;
+  const targetRoom = state.currentRoom;
 
   if (!text && !attachment) return;
+
+  // Clear composer immediately before async PBKDF2/AES encryption so fast follow-up
+  // typing or image attachment is never wiped when encryption resolves.
+  dom.messageInput.value = '';
+  dom.messageInput.style.height = '';
+  clearAttachment();
+  updateActionBtnState();
 
   const newMsg = {
     id: 'msg_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8),
@@ -1331,27 +1339,37 @@ async function sendMessage() {
     text,
     timestamp: Date.now(),
     status: 'sent',
-    attachment: attachment ? { ...attachment } : null,
+    attachment,
     reactions: {}
   };
 
   let wireMsg;
   try {
-    wireMsg = await encryptMessagePayload(newMsg, state.currentRoom);
+    wireMsg = await encryptMessagePayload(newMsg, targetRoom);
   } catch (_err) {
+    if (!dom.messageInput.value && text) {
+      dom.messageInput.value = text;
+      updateActionBtnState();
+    }
     showToast('Error al cifrar el mensaje');
     return;
   }
 
-  const serializedBytes = new Blob([JSON.stringify({ room: state.currentRoom, message: wireMsg })]).size;
+  const serializedBytes = new Blob([JSON.stringify({ room: targetRoom, message: wireMsg })]).size;
   if (serializedBytes > MAX_PAYLOAD_BYTES) {
+    if (!dom.messageInput.value && text) {
+      dom.messageInput.value = text;
+      updateActionBtnState();
+    }
     showToast('El mensaje cifrado supera el límite de 3.5 MB');
     return;
   }
 
+  if (state.currentRoom !== targetRoom) return;
+
   state.messages.push(newMsg);
   persistRoomMessages();
-  saveMessageToServer(wireMsg, state.currentRoom);
+  saveMessageToServer(wireMsg, targetRoom);
 
   appendMessageToDOM(newMsg);
   SoundFX.playSend();
@@ -1364,10 +1382,6 @@ async function sendMessage() {
     message: wireMsg
   });
 
-  dom.messageInput.value = '';
-  dom.messageInput.style.height = '';
-  clearAttachment();
-  updateActionBtnState();
   renderRecentRoomsUI();
 }
 
