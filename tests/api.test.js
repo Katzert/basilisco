@@ -614,6 +614,17 @@ test('TeleChat supports KV_REST_API_* env aliases, msg.e2e validation, /api/tele
         else process.env.KV_REST_API_TOKEN = prevKvToken;
     }
 
+    // Also verify custom Vercel Marketplace prefix detection (e.g. TELECHAT_KV_REST_API_URL)
+    process.env.TELECHAT_KV_REST_API_URL = 'https://prefixed-kv.example.test';
+    process.env.TELECHAT_KV_REST_API_TOKEN = 'prefixed-token';
+    try {
+        const prefixedStore = createTelechatStore({ fetchFn: mockFetch, persistFile: null });
+        assert.equal(prefixedStore.isRedisEnabled, true);
+    } finally {
+        delete process.env.TELECHAT_KV_REST_API_URL;
+        delete process.env.TELECHAT_KV_REST_API_TOKEN;
+    }
+
     const { createTelechatRouter } = require('../api/routes/telechat');
     const express = require('express');
 

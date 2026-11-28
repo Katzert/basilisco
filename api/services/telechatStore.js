@@ -9,9 +9,35 @@ const path = require('path');
 const MAX_MESSAGES_PER_ROOM = 200;
 const REDIS_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 
+function findRedisEnvPair(env = process.env) {
+    if (env.UPSTASH_REDIS_REST_URL && env.UPSTASH_REDIS_REST_TOKEN) {
+        return { url: env.UPSTASH_REDIS_REST_URL, token: env.UPSTASH_REDIS_REST_TOKEN };
+    }
+    if (env.KV_REST_API_URL && env.KV_REST_API_TOKEN) {
+        return { url: env.KV_REST_API_URL, token: env.KV_REST_API_TOKEN };
+    }
+    // Support Vercel Marketplace custom integration prefixes (e.g. TELECHAT_KV_REST_API_URL / *_REDIS_REST_URL)
+    for (const key of Object.keys(env)) {
+        if (key.endsWith('_REST_API_URL') && env[key]) {
+            const tokenKey = key.slice(0, -'_URL'.length) + '_TOKEN';
+            if (env[tokenKey]) {
+                return { url: env[key], token: env[tokenKey] };
+            }
+        }
+        if (key.endsWith('_REDIS_REST_URL') && env[key]) {
+            const tokenKey = key.slice(0, -'_URL'.length) + '_TOKEN';
+            if (env[tokenKey]) {
+                return { url: env[key], token: env[tokenKey] };
+            }
+        }
+    }
+    return { url: '', token: '' };
+}
+
 function createTelechatStore(options = {}) {
-    const upstashUrl = options.upstashUrl ?? (process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL);
-    const upstashToken = options.upstashToken ?? (process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN);
+    const detected = findRedisEnvPair(process.env);
+    const upstashUrl = options.upstashUrl ?? detected.url;
+    const upstashToken = options.upstashToken ?? detected.token;
     const fetchFn = options.fetchFn || fetch;
     const useRedis = Boolean(upstashUrl && upstashToken);
 
