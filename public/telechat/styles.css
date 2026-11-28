@@ -1781,15 +1781,67 @@ dialog.telechat-dialog::backdrop {
   }
 
   .message-row {
-    max-width: 92%;
+    max-width: 94%;
   }
 
   .chat-header {
-    padding: 0 12px;
+    height: auto;
+    min-height: 56px;
+    flex-wrap: wrap;
+    padding: 8px 10px;
+    gap: 8px;
+  }
+
+  .chat-header-profile {
+    min-width: 0;
+    flex: 1 1 180px;
+  }
+
+  .header-actions {
+    gap: 4px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
   }
 
   .messages-container {
     padding: 12px 10px 20px;
+  }
+
+  .msg-file-card,
+  .msg-voice-card {
+    min-width: 0;
+    width: 100%;
+  }
+
+  .chat-input-area {
+    padding: 8px 10px;
+    gap: 6px;
+  }
+
+  .toast-container {
+    left: 12px;
+    right: 12px;
+    bottom: 74px;
+    transform: none;
+    align-items: center;
+  }
+}
+
+@media (max-width: 480px) {
+  .back-link-btn span {
+    display: none;
+  }
+
+  .header-actions .btn-sm {
+    padding: 5px 8px;
+    font-size: 12px;
+  }
+
+  #room-code-badge {
+    max-width: 110px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 }
 

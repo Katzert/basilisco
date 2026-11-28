@@ -552,7 +552,6 @@ input, select, textarea {
     box-shadow: var(--shadow);
     padding: 6px;
     z-index: 1000;
-    animation: fadeIn .12s ease;
 }
 
 .dropdown-section-header {
@@ -1944,13 +1943,97 @@ kbd {
         z-index: 40;
     }
     #sidebarToggle { display: inline-flex; }
-    .message { max-width: 95%; }
-    .logo span { display: none; }
-    #topSkillName { max-width: 90px; }
+
+    .topbar {
+        position: relative;
+        flex-wrap: wrap;
+        padding: 8px 10px;
+        gap: 8px;
+    }
+    .topbar-left {
+        flex: 1 1 100%;
+        justify-content: flex-start;
+        gap: 8px;
+    }
+    .logo { font-size: .94rem; }
+    .skills-badge-btn {
+        margin-left: auto;
+        padding: 4px 8px;
+        font-size: .76rem;
+    }
+    #topSkillName { max-width: 135px; }
     .skills-count-tag { display: none; }
+
+    .controls {
+        width: 100%;
+        flex: 1 1 100%;
+        flex-wrap: wrap;
+        gap: 6px;
+        justify-content: flex-start;
+    }
+    .custom-select-wrapper {
+        position: static;
+        flex: 1 1 160px;
+        min-width: 0;
+    }
+    .custom-select-trigger {
+        width: 100%;
+        justify-content: space-between;
+        padding: 6px 10px;
+        font-size: .8rem;
+        gap: 6px;
+    }
+    .custom-select-label {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    .custom-select-sub { display: none; }
+    .custom-select-dropdown {
+        left: 10px;
+        right: 10px;
+        top: calc(100% + 4px);
+        width: auto;
+        max-width: none;
+        max-height: min(62dvh, 420px);
+    }
+    .control-chip-btn {
+        padding: 5px 8px;
+        font-size: .74rem;
+        gap: 4px;
+    }
+
+    .quota-meter {
+        flex-wrap: wrap;
+        gap: 4px 12px;
+        padding: 4px 10px;
+        font-size: .7rem;
+    }
+    .active-skill-bar {
+        flex-wrap: wrap;
+        padding: 6px 12px;
+        gap: 6px;
+    }
+    .skill-indicator-group {
+        flex: 1 1 100%;
+        justify-content: space-between;
+    }
+    .quick-tools-group {
+        width: 100%;
+        justify-content: flex-end;
+    }
+
+    .chatbox { padding: 14px 10px; }
+    .empty-dashboard { padding: 14px 6px; }
+    .message { max-width: 95%; padding: 10px 12px; }
     .skills-modal-toolbar { flex-direction: column; align-items: stretch; }
+    .input-container { padding: 8px 10px 6px; }
+    .input-area { gap: 6px; }
+    .file-label, .mic-btn { padding: 8px; }
+    textarea { font-size: .9rem; padding: 9px 10px; }
     .input-meta-bar .input-tips { display: none; }
-    .scroll-bottom-btn { right: 14px; bottom: 80px; }
+    .scroll-bottom-btn { right: 12px; bottom: 76px; }
+    .toast { max-width: calc(100% - 24px); text-align: center; }
 }
 @media (min-width: 721px) {
     #sidebarToggle { display: none; }
