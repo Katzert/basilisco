@@ -191,6 +191,10 @@ function validateTelechatPost(req, res, next) {
         return res.status(400).json({ error: 'El bloque cifrado E2E del mensaje no es válido.' });
     }
 
+    if (msg.e2e !== undefined && msg.e2e !== null && !isValidEncryptedBlob(msg.e2e)) {
+        return res.status(400).json({ error: 'El sobre cifrado E2E del mensaje no es válido.' });
+    }
+
     if (msg.attachment !== undefined && msg.attachment !== null) {
         if (!isPlainObject(msg.attachment)) {
             return res.status(400).json({ error: 'El adjunto del mensaje debe ser un objeto.' });

@@ -574,3 +574,120 @@ test('Rate limiter caps bucket map size and chatLimiter enforces stricter limit 
         await srv.close();
     }
 });
+
+test('TeleChat supports KV_REST_API_* env aliases, msg.e2e validation, /api/telechat/status, and cross-instance Redis SSE', async () => {
+    // 1. Validate KV_REST_API_* alias detection & Redis mock cross-instance SSE push
+    const kvMem = new Map();
+    const mockFetch = async (_url, opts) => {
+        const cmd = JSON.parse(opts.body);
+        const op = String(cmd[0] || '').toUpperCase();
+        if (op === 'GET') {
+            return { ok: true, json: async () => ({ result: kvMem.get(cmd[1]) ?? null }) };
+        }
+        if (op === 'SET') {
+            kvMem.set(cmd[1], cmd[2]);
+            return { ok: true, json: async () => ({ result: 'OK' }) };
+        }
+        if (op === 'DEL') {
+            kvMem.delete(cmd[1]);
+            return { ok: true, json: async () => ({ result: 1 }) };
+        }
+        return { ok: false, status: 400, json: async () => ({ error: 'Unsupported' }) };
+    };
+
+    const prevKvUrl = process.env.KV_REST_API_URL;
+    const prevKvToken = process.env.KV_REST_API_TOKEN;
+    process.env.KV_REST_API_URL = 'https://kv.example.test';
+    process.env.KV_REST_API_TOKEN = 'secret-token';
+
+    let storeA;
+    let storeB;
+    try {
+        storeA = createTelechatStore({ fetchFn: mockFetch, persistFile: null });
+        storeB = createTelechatStore({ fetchFn: mockFetch, persistFile: null });
+        assert.equal(storeA.isRedisEnabled, true);
+        assert.equal(storeB.isRedisEnabled, true);
+    } finally {
+        if (prevKvUrl === undefined) delete process.env.KV_REST_API_URL;
+        else process.env.KV_REST_API_URL = prevKvUrl;
+        if (prevKvToken === undefined) delete process.env.KV_REST_API_TOKEN;
+        else process.env.KV_REST_API_TOKEN = prevKvToken;
+    }
+
+    const { createTelechatRouter } = require('../api/routes/telechat');
+    const express = require('express');
+
+    const startSplitLambda = (store) => {
+        const app = express();
+        app.use(express.json());
+        app.use('/api', createTelechatRouter({ store, redisPollMs: 40 }));
+        return new Promise((resolve) => {
+            const server = http.createServer(app);
+            server.listen(0, '127.0.0.1', () => {
+                resolve({
+                    baseUrl: `http://127.0.0.1:${server.address().port}`,
+                    close: () => new Promise((res) => {
+                        server.closeAllConnections?.();
+                        server.close(res);
+                    })
+                });
+            });
+        });
+    };
+
+    const lambdaA = await startSplitLambda(storeA);
+    const lambdaB = await startSplitLambda(storeB);
+    const controller = new AbortController();
+
+    try {
+        // Status endpoint & storage header report redis
+        const statusRes = await fetch(`${lambdaA.baseUrl}/api/telechat/status`);
+        assert.equal(statusRes.status, 200);
+        assert.deepEqual(await statusRes.json(), { persistent: true, storage: 'redis' });
+
+        // Reject malformed msg.e2e envelope
+        const badE2e = await fetch(`${lambdaB.baseUrl}/api/messages`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ room: 'SPLIT1', message: { id: 'm_bad', e2e: { iv: 'only-iv' } } })
+        });
+        assert.equal(badE2e.status, 400);
+
+        // Open SSE on Lambda A, POST crypto.js e2e envelope to Lambda B
+        const sseRes = await fetch(`${lambdaA.baseUrl}/api/stream?room=SPLIT1&since=0`, { signal: controller.signal });
+        assert.equal(sseRes.status, 200);
+        const reader = sseRes.body.getReader();
+
+        const firstChunk = new TextDecoder().decode((await reader.read()).value);
+        assert.equal(parseSseEvents(firstChunk)[0].event, 'connected');
+
+        const postRes = await fetch(`${lambdaB.baseUrl}/api/messages`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                room: 'SPLIT1',
+                message: {
+                    id: 'm_split_1',
+                    timestamp: Date.now(),
+                    status: 'sent',
+                    reactions: {},
+                    text: '',
+                    e2e: { v: 1, alg: 'AES-GCM', kdf: 'PBKDF2', iv: 'YWJjZGVmMTIzNDU2', data: 'Y2lwaGVydGV4dA==' }
+                }
+            })
+        });
+        assert.equal(postRes.status, 200);
+
+        const secondChunk = new TextDecoder().decode((await reader.read()).value);
+        const pushed = parseSseEvents(secondChunk);
+        const msgEvt = pushed.find(e => e.event === 'message');
+        assert.ok(msgEvt, 'Expected cross-Lambda SSE message event on Lambda A');
+        assert.equal(msgEvt.data.id, 'm_split_1');
+
+        await reader.cancel().catch(() => {});
+        controller.abort();
+    } finally {
+        await lambdaA.close();
+        await lambdaB.close();
+    }
+});

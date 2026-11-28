@@ -22,11 +22,15 @@ import {
 
 const STORAGE_PREFIX = 'telechat_v1_';
 const MAX_FILE_BYTES = Math.floor(3.5 * 1024 * 1024); // 3.5 MB
+const MAX_SAFE_RAW_ATTACHMENT_BYTES = Math.floor(2.4 * 1024 * 1024); // Room for E2E base64 overhead < 3.5 MB
 const MAX_VOICE_BYTES = Math.floor(2.5 * 1024 * 1024); // 2.5 MB
 const MAX_PAYLOAD_BYTES = Math.floor(3.5 * 1024 * 1024); // Keep below Vercel 4.5 MB limit
 const MAX_PEER_RETRIES = 10;
 const SSE_BACKOFF_BASE_MS = 1000;
 const SSE_BACKOFF_MAX_MS = 30000;
+const CLOUD_POLL_INTERVAL_MS = 3000;
+const SYNC_LOOKBACK_MS = 5000;
+const PEER_HEALTH_INTERVAL_MS = 18000;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
 // --- Web Audio Synthesizer for Sound Effects ---
@@ -110,11 +114,17 @@ const state = {
   isHost: false,
   peerInstance: null,
   peerRetryTimer: null,
+  cloudPollTimer: null,
+  peerHealthTimer: null,
   broadcastChannel: null,
   eventSource: null,
   sseReconnectTimer: null,
   sseRetryAttempt: 0,
   lastServerSyncTs: 0,
+  serverPersistent: null,
+  initialSyncDone: false,
+  pendingOutbox: new Map(), // msgId -> { room, wireMsg }
+  lastLifecycleSyncAt: 0,
   seenOps: new Set(),
   pendingAttachment: null,
   mediaRecorder: null,
@@ -443,12 +453,13 @@ function renderUserProfileUI() {
 function updateLastServerSyncTs(msgs) {
   if (!Array.isArray(msgs)) return;
   msgs.forEach((m) => {
+    if (!m || typeof m !== 'object') return;
     const ts = Math.max(Number(m.timestamp) || 0, Number(m.updatedAt) || 0);
     if (ts > state.lastServerSyncTs) state.lastServerSyncTs = ts;
   });
 }
 
-async function mergeServerMessages(roomCode, rawList) {
+async function mergeServerMessages(roomCode, rawList, fromServer = false) {
   if (!Array.isArray(rawList) || rawList.length === 0) return false;
 
   const decryptedList = await Promise.all(
@@ -483,7 +494,10 @@ async function mergeServerMessages(roomCode, rawList) {
     }
   });
 
-  updateLastServerSyncTs(decryptedList);
+  if (fromServer) {
+    // Advance sync cursor strictly from server-returned wire metadata
+    updateLastServerSyncTs(rawList);
+  }
   if (changed) {
     state.messages.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
     await persistRoomMessages(roomCode);
@@ -493,6 +507,7 @@ async function mergeServerMessages(roomCode, rawList) {
 
 async function loadRoomMessages(roomCode) {
   state.lastServerSyncTs = 0;
+  state.initialSyncDone = false;
 
   const localStored = await loadRoomHistory(roomCode);
   if (Array.isArray(localStored) && localStored.length > 0) {
@@ -500,7 +515,6 @@ async function loadRoomMessages(roomCode) {
       localStored.map((m) => (m && m.e2e ? decryptMessagePayload(m, roomCode) : Promise.resolve(m)))
     );
     state.messages = state.messages.filter(Boolean);
-    updateLastServerSyncTs(state.messages);
   } else {
     state.messages = [];
   }
@@ -510,12 +524,23 @@ async function loadRoomMessages(roomCode) {
   try {
     const res = await fetch(`/api/messages?room=${encodeURIComponent(roomCode)}`);
     if (res.ok) {
+      const storageHdr = res.headers.get('X-Telechat-Storage');
+      if (storageHdr === 'redis' || storageHdr === 'memory') {
+        state.serverPersistent = storageHdr === 'redis';
+        updateCloudFallbackStatus();
+      }
       const serverMsgs = await res.json();
       if (state.currentRoom !== roomCode) return;
-      const changed = await mergeServerMessages(roomCode, serverMsgs);
+      state.initialSyncDone = true;
+      const changed = await mergeServerMessages(roomCode, serverMsgs, true);
       if (changed) {
         renderAllMessages();
         renderRecentRoomsUI();
+        state.messages.forEach((m) => {
+          if (m.senderId !== state.currentUser.id && m.status !== 'read') {
+            markMessageAsRead(m.id, true);
+          }
+        });
       }
     }
   } catch (_err) {
@@ -524,20 +549,40 @@ async function loadRoomMessages(roomCode) {
 }
 
 async function syncMissedMessages(roomCode) {
-  if (state.currentRoom !== roomCode) return;
+  if (!roomCode || state.currentRoom !== roomCode) return;
   try {
-    const sinceParam = state.lastServerSyncTs > 0 ? `&since=${encodeURIComponent(state.lastServerSyncTs)}` : '';
+    const effectiveSince = state.lastServerSyncTs > SYNC_LOOKBACK_MS
+      ? state.lastServerSyncTs - SYNC_LOOKBACK_MS
+      : 0;
+    const sinceParam = effectiveSince > 0 ? `&since=${encodeURIComponent(effectiveSince)}` : '';
     const res = await fetch(`/api/messages?room=${encodeURIComponent(roomCode)}${sinceParam}`);
     if (!res.ok) return;
+    const storageHdr = res.headers.get('X-Telechat-Storage');
+    if (storageHdr === 'redis' || storageHdr === 'memory') {
+      state.serverPersistent = storageHdr === 'redis';
+    }
     const missed = await res.json();
     if (state.currentRoom !== roomCode) return;
+    state.initialSyncDone = true;
     const prevIds = new Set(state.messages.map((m) => m.id));
-    const changed = await mergeServerMessages(roomCode, missed);
+    const changed = await mergeServerMessages(roomCode, missed, true);
     if (changed) {
       const newOnes = state.messages.filter((m) => !prevIds.has(m.id));
       if (newOnes.length > 0) {
-        newOnes.forEach((m) => appendMessageToDOM(m, true));
+        let hasIncomingFromOther = false;
+        newOnes.forEach((m) => {
+          appendMessageToDOM(m, true);
+          if (m.senderId !== state.currentUser.id) {
+            hasIncomingFromOther = true;
+            if (m.status !== 'read') {
+              markMessageAsRead(m.id, true);
+            }
+          }
+        });
         renderRecentRoomsUI();
+        if (hasIncomingFromOther) {
+          SoundFX.playReceive();
+        }
       }
     }
   } catch (_err) {}
@@ -548,21 +593,48 @@ async function persistRoomMessages(roomCode = state.currentRoom) {
   await saveRoomHistory(roomCode, state.messages);
 }
 
-async function saveMessageToServer(wireMsg) {
-  if (!state.currentRoom) return;
+async function saveMessageToServer(wireMsg, roomCode = state.currentRoom, attempt = 0) {
+  if (!roomCode || !wireMsg || !wireMsg.id) return false;
+  state.pendingOutbox.set(wireMsg.id, { room: roomCode, wireMsg });
   try {
     const res = await fetch('/api/messages', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ room: state.currentRoom, message: wireMsg })
+      body: JSON.stringify({ room: roomCode, message: wireMsg })
     });
+    if (res.ok) {
+      state.pendingOutbox.delete(wireMsg.id);
+      return true;
+    }
     if (res.status === 413) {
+      state.pendingOutbox.delete(wireMsg.id);
       showToast('El servidor rechazó el mensaje por superar 3.5 MB');
-    } else if (!res.ok) {
+      return false;
+    }
+    if (res.status >= 400 && res.status < 500) {
+      state.pendingOutbox.delete(wireMsg.id);
       showToast('Error al sincronizar mensaje con el servidor');
+      return false;
     }
   } catch (_err) {
-    // Message remains persisted locally and relayed via P2P if connected
+    // Transient network drop (e.g. mobile handoff); retry below
+  }
+
+  if (attempt < 2 && state.currentRoom === roomCode) {
+    const delayMs = 600 * Math.pow(3, attempt);
+    await new Promise((r) => setTimeout(r, delayMs));
+    if (state.currentRoom === roomCode) {
+      return saveMessageToServer(wireMsg, roomCode, attempt + 1);
+    }
+  }
+  return false;
+}
+
+async function flushPendingUploads(roomCode = state.currentRoom) {
+  if (!roomCode || state.pendingOutbox.size === 0) return;
+  const entries = Array.from(state.pendingOutbox.values()).filter((e) => e.room === roomCode);
+  for (const item of entries) {
+    await saveMessageToServer(item.wireMsg, item.room, 2);
   }
 }
 
@@ -682,28 +754,59 @@ function closeServerSSE() {
   }
 }
 
+function updateCloudFallbackStatus() {
+  if (state.peers.size > 0) return;
+  if (state.serverPersistent === true) {
+    updateConnectionStatus('En línea (Modo Nube SSE)');
+  } else if (state.serverPersistent === false) {
+    updateConnectionStatus('En línea (Modo Nube SSE · RAM)');
+  } else {
+    updateConnectionStatus('En línea (Modo Nube SSE)');
+  }
+}
+
+async function refreshServerStorageStatus(roomCode) {
+  try {
+    const res = await fetch('/api/telechat/status');
+    if (!res.ok || state.currentRoom !== roomCode) return;
+    const info = await res.json();
+    state.serverPersistent = Boolean(info && info.persistent);
+    updateCloudFallbackStatus();
+  } catch (_err) {}
+}
+
 function setupServerSSE(roomCode, isReconnect = false) {
   closeServerSSE();
   if (typeof EventSource === 'undefined') return;
 
   try {
-    const es = new EventSource(`/api/stream?room=${encodeURIComponent(roomCode)}`);
+    const sinceQuery = isReconnect && state.lastServerSyncTs > 0
+      ? `&since=${encodeURIComponent(Math.max(0, state.lastServerSyncTs - SYNC_LOOKBACK_MS))}`
+      : '';
+    const es = new EventSource(`/api/stream?room=${encodeURIComponent(roomCode)}${sinceQuery}`);
     state.eventSource = es;
 
     es.addEventListener('connected', () => {
       const wasDisconnected = isReconnect || state.sseRetryAttempt > 0;
       state.sseRetryAttempt = 0;
-      if (wasDisconnected) {
+      if (wasDisconnected || !state.initialSyncDone) {
         syncMissedMessages(roomCode);
       }
+      flushPendingUploads(roomCode);
     });
 
     es.addEventListener('message', async (e) => {
       try {
         const wireMsg = JSON.parse(e.data);
+        if (state.currentRoom !== roomCode || !wireMsg || !wireMsg.id) return;
+        const alreadyExists = state.messages.some((m) => m.id === wireMsg.id);
+        if (alreadyExists) {
+          await mergeServerMessages(roomCode, [wireMsg], true);
+          return;
+        }
         const msg = await decryptMessagePayload(wireMsg, roomCode);
         if (state.currentRoom !== roomCode || !msg) return;
-        updateLastServerSyncTs([msg]);
+        updateLastServerSyncTs([wireMsg]);
         handleIncomingChatMessage(msg);
       } catch (_err) {}
     });
@@ -779,17 +882,59 @@ function updatePeerBadgesUI() {
   }
 }
 
+function stopRoomLoops() {
+  if (state.peerRetryTimer) {
+    clearTimeout(state.peerRetryTimer);
+    state.peerRetryTimer = null;
+  }
+  if (state.cloudPollTimer) {
+    clearInterval(state.cloudPollTimer);
+    state.cloudPollTimer = null;
+  }
+  if (state.peerHealthTimer) {
+    clearInterval(state.peerHealthTimer);
+    state.peerHealthTimer = null;
+  }
+}
+
+function startRoomLoops(roomCode) {
+  stopRoomLoops();
+  state.cloudPollTimer = setInterval(() => {
+    if (document.hidden || state.currentRoom !== roomCode) return;
+    if (state.pendingOutbox.size > 0) {
+      flushPendingUploads(roomCode);
+    }
+    if (state.peers.size === 0) {
+      syncMissedMessages(roomCode);
+    }
+  }, CLOUD_POLL_INTERVAL_MS);
+
+  state.peerHealthTimer = setInterval(() => {
+    if (document.hidden || state.currentRoom !== roomCode) return;
+    if (state.peers.size > 0) return;
+    if (!state.peerInstance || state.peerInstance.destroyed) {
+      initPeerConnection(roomCode, 0);
+    } else if (state.peerInstance.disconnected) {
+      try {
+        state.peerInstance.reconnect();
+      } catch (_err) {
+        initPeerConnection(roomCode, 0);
+      }
+    } else if (!state.isHost) {
+      // If previous host left, retry claiming/connecting to hostPeerId
+      initPeerConnection(roomCode, 0);
+    }
+  }, PEER_HEALTH_INTERVAL_MS);
+}
+
 function connectToRoom(rawCode) {
   const roomCode = normalizeRoomCode(rawCode);
   state.currentRoom = roomCode;
   state.sseRetryAttempt = 0;
   state.connectedPeersInfo.clear();
+  state.pendingOutbox.clear();
+  stopRoomLoops();
   addRecentRoom(roomCode);
-
-  if (state.peerRetryTimer) {
-    clearTimeout(state.peerRetryTimer);
-    state.peerRetryTimer = null;
-  }
 
   // Update URL param without full reload
   try {
@@ -828,6 +973,8 @@ function connectToRoom(rawCode) {
   }
   state.peers.clear();
   updateConnectionStatus('Conectando a la nube...');
+  refreshServerStorageStatus(roomCode);
+  startRoomLoops(roomCode);
   initPeerConnection(roomCode, 0);
 }
 
@@ -836,13 +983,18 @@ function initPeerConnection(roomCode, attempt) {
 
   if (typeof Peer === 'undefined') {
     if (attempt >= MAX_PEER_RETRIES) {
-      updateConnectionStatus('En línea (Modo Nube SSE)');
+      updateCloudFallbackStatus();
       return;
     }
     state.peerRetryTimer = setTimeout(() => {
       initPeerConnection(roomCode, attempt + 1);
     }, 200);
     return;
+  }
+
+  if (state.peerInstance && !state.peerInstance.destroyed) {
+    state.peerInstance.destroy();
+    state.peerInstance = null;
   }
 
   const hostPeerId = `tchat_${roomCode.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
@@ -868,16 +1020,25 @@ function initPeerConnection(roomCode, attempt) {
       setupPeerEvents(conn);
     });
 
+    peer.on('disconnected', () => {
+      if (state.currentRoom === roomCode && !peer.destroyed) {
+        try {
+          peer.reconnect();
+        } catch (_err) {}
+      }
+    });
+
     peer.on('error', (err) => {
       if (state.currentRoom !== roomCode) return;
       if (err && err.type === 'unavailable-id') {
+        peer.destroy();
         connectAsClientPeer(hostPeerId, roomCode);
       } else {
-        updateConnectionStatus('En línea (Modo Nube SSE)');
+        updateCloudFallbackStatus();
       }
     });
   } catch (_err) {
-    updateConnectionStatus('En línea (Modo Nube SSE)');
+    updateCloudFallbackStatus();
   }
 }
 
@@ -905,11 +1066,28 @@ function connectAsClientPeer(hostPeerId, roomCode) {
       setupPeerEvents(incomingConn);
     });
 
-    clientPeer.on('error', () => {
-      updateConnectionStatus('En línea (Sincronizado vía Nube)');
+    clientPeer.on('disconnected', () => {
+      if (state.currentRoom === roomCode && !clientPeer.destroyed) {
+        try {
+          clientPeer.reconnect();
+        } catch (_err) {}
+      }
+    });
+
+    clientPeer.on('error', (err) => {
+      if (state.currentRoom !== roomCode) return;
+      updateCloudFallbackStatus();
+      if (err && err.type === 'peer-unavailable') {
+        clearTimeout(state.peerRetryTimer);
+        state.peerRetryTimer = setTimeout(() => {
+          if (state.currentRoom === roomCode && state.peers.size === 0) {
+            initPeerConnection(roomCode, 0);
+          }
+        }, 1500 + Math.floor(Math.random() * 1000));
+      }
     });
   } catch (_err) {
-    updateConnectionStatus('En línea (Sincronizado vía Nube)');
+    updateCloudFallbackStatus();
   }
 }
 
@@ -919,10 +1097,13 @@ function setupPeerEvents(conn) {
     updatePeerBadgesUI();
     showToast('Otro usuario se unió a la conversación');
 
+    const recentSubset = state.messages.slice(-150);
+    const knownIds = recentSubset.map((m) => m.id).filter(Boolean);
     let encryptedHistory = null;
-    if (state.isHost && state.messages.length > 0) {
+    const textOnlyRecent = recentSubset.filter((m) => !m.attachment).slice(-25);
+    if (textOnlyRecent.length > 0) {
       encryptedHistory = await Promise.all(
-        state.messages.map((m) => encryptMessagePayload(m, state.currentRoom))
+        textOnlyRecent.map((m) => encryptMessagePayload(m, state.currentRoom))
       );
     }
 
@@ -933,6 +1114,7 @@ function setupPeerEvents(conn) {
         name: state.currentUser.name,
         color: sanitizeColor(state.currentUser.color)
       },
+      knownIds,
       history: encryptedHistory
     });
   });
@@ -946,7 +1128,7 @@ function setupPeerEvents(conn) {
     state.connectedPeersInfo.delete(conn.peer);
     updatePeerBadgesUI();
     if (state.peers.size === 0) {
-      updateConnectionStatus('En línea (Modo Nube SSE)');
+      updateCloudFallbackStatus();
     }
   });
 
@@ -999,11 +1181,65 @@ async function handleIncomingPacket(packet, sourceConn) {
           updatePeerBadgesUI();
         }
       }
-      if (Array.isArray(packet.history) && packet.history.length > 0 && state.messages.length === 0) {
-        const changed = await mergeServerMessages(state.currentRoom, packet.history);
+      if (Array.isArray(packet.history) && packet.history.length > 0) {
+        const prevIds = new Set(state.messages.map((m) => m.id));
+        const changed = await mergeServerMessages(state.currentRoom, packet.history, false);
         if (changed) {
           renderAllMessages();
           renderRecentRoomsUI();
+          state.messages.forEach((m) => {
+            if (!prevIds.has(m.id) && m.senderId !== state.currentUser.id && m.status !== 'read') {
+              markMessageAsRead(m.id, true);
+            }
+          });
+        }
+      }
+      if (Array.isArray(packet.knownIds) && sourceConn && sourceConn.open) {
+        const haveIds = new Set(state.messages.map((m) => m.id));
+        const missingIds = packet.knownIds.filter((id) => typeof id === 'string' && !haveIds.has(id));
+        if (missingIds.length > 0) {
+          try {
+            sourceConn.send({ type: 'REQUEST_HISTORY', ids: missingIds.slice(-100) });
+          } catch (_err) {}
+        }
+      }
+      break;
+    }
+
+    case 'REQUEST_HISTORY': {
+      if (!Array.isArray(packet.ids) || !sourceConn || !sourceConn.open) break;
+      const requested = new Set(packet.ids);
+      const matches = state.messages.filter((m) => requested.has(m.id));
+      for (let i = 0; i < matches.length; i += 6) {
+        const chunk = matches.slice(i, i + 6);
+        const encryptedChunk = await Promise.all(
+          chunk.map((m) => encryptMessagePayload(m, state.currentRoom))
+        );
+        try {
+          sourceConn.send({ type: 'HISTORY_BATCH', messages: encryptedChunk });
+        } catch (_err) {}
+      }
+      break;
+    }
+
+    case 'HISTORY_BATCH': {
+      if (!Array.isArray(packet.messages) || packet.messages.length === 0) break;
+      const prevIds = new Set(state.messages.map((m) => m.id));
+      const changed = await mergeServerMessages(state.currentRoom, packet.messages, false);
+      if (changed) {
+        renderAllMessages();
+        renderRecentRoomsUI();
+        let hasIncomingFromOther = false;
+        state.messages.forEach((m) => {
+          if (!prevIds.has(m.id) && m.senderId !== state.currentUser.id) {
+            hasIncomingFromOther = true;
+            if (m.status !== 'read') {
+              markMessageAsRead(m.id, true);
+            }
+          }
+        });
+        if (hasIncomingFromOther) {
+          SoundFX.playReceive();
         }
       }
       break;
@@ -1114,9 +1350,8 @@ async function sendMessage() {
   }
 
   state.messages.push(newMsg);
-  updateLastServerSyncTs([newMsg]);
   persistRoomMessages();
-  saveMessageToServer(wireMsg);
+  saveMessageToServer(wireMsg, state.currentRoom);
 
   appendMessageToDOM(newMsg);
   SoundFX.playSend();
@@ -1683,7 +1918,11 @@ function compressImageIfNeeded(file, maxDimension = 1280, quality = 0.85) {
         canvas.height = height;
         const ctx = canvas.getContext('2d');
         ctx.drawImage(img, 0, 0, width, height);
-        resolve(canvas.toDataURL('image/jpeg', quality));
+        let encoded = canvas.toDataURL('image/jpeg', quality);
+        if (encoded.length > MAX_SAFE_RAW_ATTACHMENT_BYTES) {
+          encoded = canvas.toDataURL('image/jpeg', 0.62);
+        }
+        resolve(encoded);
       } catch (err) {
         reject(err);
       } finally {
@@ -1734,8 +1973,8 @@ async function handleSelectedFile(file) {
     return;
   }
 
-  if (dataUrl.length > MAX_FILE_BYTES) {
-    showToast('El archivo codificado supera el límite de 3.5 MB del servidor');
+  if (dataUrl.length > MAX_SAFE_RAW_ATTACHMENT_BYTES) {
+    showToast('El archivo codificado supera el límite seguro (2.4 MB sin cifrar / 3.5 MB cifrado)');
     return;
   }
 
@@ -2224,7 +2463,28 @@ function setupEvents() {
     filterSidebarRooms(e.target.value);
   });
 
+  const triggerLifecycleSync = () => {
+    const now = Date.now();
+    if (!state.currentRoom || now - state.lastLifecycleSyncAt < 1500) return;
+    state.lastLifecycleSyncAt = now;
+    flushPendingUploads(state.currentRoom);
+    syncMissedMessages(state.currentRoom);
+    if (!state.eventSource || state.eventSource.readyState === 2) {
+      setupServerSSE(state.currentRoom, true);
+    }
+    if (state.peers.size === 0 && (!state.peerInstance || state.peerInstance.destroyed)) {
+      initPeerConnection(state.currentRoom, 0);
+    }
+  };
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) triggerLifecycleSync();
+  });
+  window.addEventListener('focus', triggerLifecycleSync);
+  window.addEventListener('online', triggerLifecycleSync);
+
   window.addEventListener('beforeunload', () => {
+    stopRoomLoops();
     closeServerSSE();
     if (state.peerInstance) {
       state.peerInstance.destroy();

@@ -10,8 +10,8 @@ const MAX_MESSAGES_PER_ROOM = 200;
 const REDIS_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 
 function createTelechatStore(options = {}) {
-    const upstashUrl = options.upstashUrl ?? process.env.UPSTASH_REDIS_REST_URL;
-    const upstashToken = options.upstashToken ?? process.env.UPSTASH_REDIS_REST_TOKEN;
+    const upstashUrl = options.upstashUrl ?? (process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL);
+    const upstashToken = options.upstashToken ?? (process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN);
     const fetchFn = options.fetchFn || fetch;
     const useRedis = Boolean(upstashUrl && upstashToken);
 
@@ -159,7 +159,7 @@ function createTelechatStore(options = {}) {
         target.status = 'read';
         target.updatedAt = Date.now();
         await writeRoom(room, list);
-        return { updated: true, messageId };
+        return { updated: true, messageId, updatedAt: target.updatedAt };
     }
 
     async function clearRoom(room) {
